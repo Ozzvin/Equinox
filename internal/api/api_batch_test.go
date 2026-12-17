@@ -10,7 +10,98 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Ozzvin/equinox/internal/config"
+	"github.com/Ozzvin/equinox/internal/core"
 )
+
+func TestAddDialogLabelsWithoutMainPage(t *testing.T) {
+	var server *Server
+	e := setup(t, func(s *Server) { server = s })
+	folder := filepath.Join(e.dir, "films")
+	if err := server.cfg.Update(func(s *config.Settings) {
+		s.LabelPaths = map[string]string{"Films": folder, "NoFolder": ""}
+		s.LabelColors = map[string]string{"Films": "violet"}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.m.AddMagnet("magnet:?xt=urn:btih:"+strings.Repeat("12", 20), core.WithLabel("TorrentOnly"), core.WithPaused()); err != nil {
+		t.Fatal(err)
+	}
+	read := func(method, path, body string) (map[string]string, map[string]string) {
+		t.Helper()
+		r := e.do(t, method, path, strings.NewReader(body), nil)
+		defer r.Body.Close()
+		var info struct {
+			Labels      map[string]string `json:"labels"`
+			LabelColors map[string]string `json:"labelColors"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&info); err != nil {
+			t.Fatal(err)
+		}
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("dialog response: %d", r.StatusCode)
+		}
+		return info.Labels, info.LabelColors
+	}
+	// No GET /api/torrents or /api/settings: the add window must be self-contained.
+	previousColors := server.cfg.Get().LabelColors
+	for _, req := range [][3]string{{"GET", "/api/add-dialog", ""}, {"PUT", "/api/add-defaults", `{"paused":true}`}} {
+		labels, colors := read(req[0], req[1], req[2])
+		if len(labels) != 3 || labels["Films"] != folder || colors["Films"] != "violet" {
+			t.Fatalf("labels/colours: %v / %v", labels, colors)
+		}
+		for _, name := range []string{"NoFolder", "TorrentOnly"} {
+			if path, ok := labels[name]; !ok || path != "" || !config.ValidLabelColor(colors[name]) {
+				t.Fatalf("label without a folder %q: %v / %v", name, labels, colors)
+			}
+		}
+	}
+	if _, ok := server.cfg.Get().LabelPaths["TorrentOnly"]; ok {
+		t.Fatal("reading dialog info must not add torrent-only labels to configured paths")
+	}
+	if len(previousColors) != 1 || previousColors["Films"] != "violet" {
+		t.Fatal("assigning colours must not mutate a snapshot another response may be encoding")
+	}
+	// A selected label still reaches the batch endpoint and chooses its folder.
+	r := e.do(t, "POST", "/api/add-batch", strings.NewReader(`{"items":[{"infohash":"`+strings.Repeat("34", 20)+`","options":{"label":"Films","paused":true}}]}`), nil)
+	var result struct {
+		Results []struct {
+			OK   bool   `json:"ok"`
+			Hash string `json:"hash"`
+		} `json:"results"`
+	}
+	err := json.NewDecoder(r.Body).Decode(&result)
+	r.Body.Close()
+	if err != nil || r.StatusCode != http.StatusOK || len(result.Results) != 1 || !result.Results[0].OK {
+		t.Fatalf("batch add: %d %+v %v", r.StatusCode, result, err)
+	}
+	found := false
+	for _, st := range e.m.List() {
+		if st.Hash == result.Results[0].Hash {
+			found = true
+			if st.Label != "Films" || st.SavePath != folder || !st.Paused {
+				t.Fatalf("added torrent options: %+v", st)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("added torrent not found")
+	}
+	if err := server.cfg.Update(func(s *config.Settings) {
+		s.LabelPaths = map[string]string{"Fresh": ""}
+		s.LabelColors = map[string]string{"Fresh": "coral"}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	labels, colors := read("GET", "/api/add-dialog", "")
+	if _, old := labels["NoFolder"]; old || colors["Fresh"] != "coral" {
+		t.Fatalf("reopened dialog must use current labels/colours: %v / %v", labels, colors)
+	}
+	if _, ok := labels["Fresh"]; !ok {
+		t.Fatal("newly configured label is missing")
+	}
+}
 
 func stageFile(t *testing.T, e *env, data []byte) (int, map[string]any) {
 	t.Helper()

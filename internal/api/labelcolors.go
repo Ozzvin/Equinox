@@ -1,6 +1,7 @@
 package api
 
 import (
+	"maps"
 	"sort"
 
 	"github.com/Ozzvin/equinox/internal/config"
@@ -41,6 +42,7 @@ func (s *Server) colorLabels(list []core.Status) {
 				still = append(still, l)
 			}
 		}
-		c.LabelColors = config.AssignLabelColors(c.LabelColors, still)
+		// Other requests may still be encoding the previous settings snapshot.
+		c.LabelColors = config.AssignLabelColors(maps.Clone(c.LabelColors), still)
 	})
 }

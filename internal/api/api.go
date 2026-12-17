@@ -742,7 +742,26 @@ func (s *Server) addBatch(w http.ResponseWriter, r *http.Request) {
 
 // addDialog returns what the "Add torrents" dialog starts with.
 func (s *Server) addDialog(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.m.AddDialog())
+	list := s.m.List()
+	s.colorLabels(list)
+	info := s.m.AddDialog()
+	// This response is also used by the standalone add window, which never
+	// loads the main torrent list or settings. Copy the configured paths before
+	// including labels that only exist on torrents; do not mutate settings.
+	labels := make(map[string]string, len(info.Labels))
+	for label, path := range info.Labels {
+		labels[label] = path
+	}
+	for _, t := range list {
+		if _, ok := labels[t.Label]; t.Label != "" && !ok {
+			labels[t.Label] = ""
+		}
+	}
+	info.Labels = labels
+	writeJSON(w, http.StatusOK, struct {
+		core.AddDialogInfo
+		LabelColors map[string]string `json:"labelColors"`
+	}{info, s.cfg.Get().LabelColors})
 }
 
 func (s *Server) putAddDefaults(w http.ResponseWriter, r *http.Request) {
@@ -755,7 +774,7 @@ func (s *Server) putAddDefaults(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, s.m.AddDialog())
+	s.addDialog(w, r)
 }
 
 // createTorrent starts making a .torrent from local data (202 with the job); follow it with

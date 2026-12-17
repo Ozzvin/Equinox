@@ -461,8 +461,8 @@
   // the colour fewest labels have (the earlier in this order on a tie, each next one far from those before it);
   // a colour from the name is only a stand-in until the list of torrents brings that.
   const LABEL_COLORS = [["cyan", "Бирюзовый"], ["pink", "Розовый"], ["violet", "Фиолетовый"], ["olive", "Оливковый"], ["coral", "Коралловый"], ["purple", "Пурпурный"], ["brown", "Коричневый"]];
-  const labelColor = (name) => {
-    const own = settings && settings.labelColors && settings.labelColors[name];
+  const labelColor = (name, colors = settings && settings.labelColors) => {
+    const own = colors && colors[name];
     if (own && LABEL_COLORS.some(([id]) => id === own)) return own;
     let h = 0; for (const ch of name) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
     return LABEL_COLORS[h % LABEL_COLORS.length][0];
@@ -3458,7 +3458,7 @@
   $("st-wizard").onclick = () => { $("dlg-settings").close(); openWizard(); };
   // A label field with a list of the labels in the look of the program (the browser's own list of a <datalist> is a
   // grey system box): the list opens on focus, narrows to what is typed, and is driven by the arrows, Enter and Escape.
-  function labelPicker(input) {
+  function labelPicker(input, labels = allLabels, color = labelColor) {
     const box = document.createElement("div");
     box.className = "lpick"; box.hidden = true; box.setAttribute("role", "listbox");
     input.after(box);
@@ -3466,9 +3466,9 @@
     let items = [], at = -1, typed = false, picking = false;
     const draw = () => {
       const q = typed ? input.value.trim().toLowerCase() : "";
-      items = allLabels().filter((l) => !q || l.toLowerCase().includes(q));
+      items = labels().filter((l) => !q || l.toLowerCase().includes(q));
       if (!items.length) { box.hidden = true; return; }
-      box.innerHTML = items.map((l, i) => `<button type="button" role="option" tabindex="-1" data-lp="${i}" aria-selected="${i === at}"><i class="tagdot lc-${labelColor(l)}"></i><span>${esc(l)}</span></button>`).join("");
+      box.innerHTML = items.map((l, i) => `<button type="button" role="option" tabindex="-1" data-lp="${i}" aria-selected="${i === at}"><i class="tagdot lc-${color(l)}"></i><span>${esc(l)}</span></button>`).join("");
       // fixed to the window, so the list may hang below the dialog instead of giving it a scrollbar; upwards when
       // there is no room under the field
       const r = input.getBoundingClientRect();
@@ -3502,7 +3502,11 @@
     box.addEventListener("mousedown", (e) => { const b = e.target.closest("[data-lp]"); if (b) { e.preventDefault(); pick(Number(b.dataset.lp)); } });
   }
   labelPicker($("lb-input"));
-  labelPicker($("ao-label"));
+  // The separate add window has no main-page torrents/settings. Read the fresh
+  // dialog response lazily so reopening also picks up labels and colour changes.
+  labelPicker($("ao-label"),
+    () => Object.keys((addInfo && addInfo.labels) || {}).filter(Boolean).sort((a, b) => a.localeCompare(b)),
+    (name) => labelColor(name, addInfo && addInfo.labelColors));
 
   // the first start: offer the guide once
   if (!ADD_WINDOW) (async () => { if (!token) return; try { const s = await api("GET", "/api/settings"); if (!s.setupDone) openWizard(); } catch (_) {} })();
