@@ -12,7 +12,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -36,7 +35,6 @@ const (
 	maxSetupBytes    = 256 << 20 // the installer; it is ~10 MB today
 	maxSumsBytes     = 1 << 20   // SHA256SUMS.txt is a handful of lines
 	maxReleaseBytes  = 8 << 20   // the release JSON from the GitHub API
-	maxVersionBytes  = 64        // the mirror's version.txt: "v1.0.35"
 	maxNotesBytes    = 256 << 10 // the mirror's notes.md, if it has one
 	maxManifestBytes = 64 << 10  // latest.json: a line per platform
 )
@@ -44,12 +42,8 @@ const (
 // manifestName is the release's list of the version each platform's files really are, keyed as buildinfo.Platform
 // names them: {"windows": "1.1.1", "umbrel": "1.1.0", "linux": "1.1.1"}. A release carries the files of every
 // platform, and those of a platform it did not change are the previous release's as they were, so the tag is the
-// version of none of them in particular. A release without it (all of them up to 1.1.0) is one version throughout:
-// its tag. The mirror keeps a copy beside version.txt.
+// version of none of them in particular. The manifest is required on GitHub and on the mirror.
 const manifestName = "latest.json"
-
-// errNotFound is a file the server says it does not have (404), as opposed to one it could not give.
-var errNotFound = errors.New("not found")
 
 // manifestVersion reads this platform's version out of a manifest: "" when the release has nothing for it.
 func manifestVersion(b []byte) (string, error) {
@@ -76,8 +70,8 @@ var githubWait = 10 * time.Second
 var APIURL = "https://api.github.com/repos/Ozzvin/equinox/releases/latest"
 
 // MirrorBase is the folder on the site that mirrors the latest release (refreshed from GitHub every hour by the
-// site itself): version.txt with the tag, SHA256SUMS.txt from the release, the installer under both its names,
-// and, if present, notes.md with the release's description. Empty turns the mirror off (tests).
+// site itself): latest.json, SHA256SUMS.txt, the installer under its fixed name, and optional notes.md.
+// Empty turns the mirror off (tests).
 var MirrorBase = "https://equinoxtorrent.com/download/"
 
 // Info describes a GitHub release that is newer than the version currently running.
@@ -95,13 +89,8 @@ type Info struct {
 	mirrorSumsURL  string
 }
 
-// legacySetupName is the installer's name in the releases before 1.0.17 and again from the one after 1.1.0, whose
-// files carry no version (latest.json tells it). Releases up to 1.0.45 also published the installer under it for the
-// copies older than 1.0.17, which look for exactly this name; 1.0.46 to 1.1.0 did not.
-const legacySetupName = "Equinox-Setup.exe"
-
-// versionedSetupName is the installer's name in the releases 1.0.17 to 1.1.0: "Equinox-Setup-1.0.17.exe".
-func versionedSetupName(version string) string { return "Equinox-Setup-" + version + ".exe" }
+// installerName is the fixed release asset name; versions are read only from latest.json.
+const installerName = "Equinox-Setup.exe"
 
 type ghAsset struct {
 	Name string `json:"name"`
@@ -196,28 +185,14 @@ func fetch(ctx context.Context) (*Info, error) {
 	return minfo, nil
 }
 
-// fetchMirror reads the latest release from the site's mirror: its version from latest.json, or from version.txt
-// when the mirror has no manifest, the installer's name from the release's SHA256SUMS.txt (the versioned name if it
-// is listed, else the old fixed one), and the description from notes.md when the mirror has one.
+// fetchMirror reads the platform version from latest.json and the fixed installer from SHA256SUMS.txt.
 func fetchMirror(ctx context.Context) (*Info, error) {
-	var latest string
 	manifest, err := getSmall(ctx, MirrorBase+manifestName, maxManifestBytes)
-	switch {
-	case err == nil:
-		if latest, err = manifestVersion(manifest); err != nil || latest == "" {
-			return nil, err
-		}
-	case errors.Is(err, errNotFound):
-		// a release before the manifest, or the site's copy script before it: one version throughout
-		tag, err := getSmall(ctx, MirrorBase+"version.txt", maxVersionBytes)
-		if err != nil {
-			return nil, err
-		}
-		if latest = strings.TrimPrefix(strings.TrimSpace(string(tag)), "v"); !plainVersion(latest) {
-			return nil, fmt.Errorf("update: the mirror's version.txt is not a version: %q", tag)
-		}
-	default:
-		// the tag may be ahead of this platform's files: without the manifest the check does not guess
+	if err != nil {
+		return nil, err
+	}
+	latest, err := manifestVersion(manifest)
+	if err != nil || latest == "" {
 		return nil, err
 	}
 	if compareVersions(latest, buildinfo.Version) <= 0 {
@@ -227,12 +202,9 @@ func fetchMirror(ctx context.Context) (*Info, error) {
 	if err != nil {
 		return nil, err
 	}
-	name := versionedSetupName(latest)
+	name := installerName
 	if _, err := findSum(sums, name); err != nil {
-		name = legacySetupName
-		if _, err := findSum(sums, name); err != nil {
-			return nil, fmt.Errorf("update: the mirror has no installer for %s", latest)
-		}
+		return nil, fmt.Errorf("update: the mirror has no installer for %s", latest)
 	}
 	info := &Info{Version: latest, URL: MirrorBase + name, setupURL: MirrorBase + name, setupName: name, sumsURL: MirrorBase + "SHA256SUMS.txt"}
 	if notes, err := getSmall(ctx, MirrorBase+"notes.md", maxNotesBytes); err == nil {
@@ -253,9 +225,6 @@ func getSmall(ctx context.Context, url string, limit int64) ([]byte, error) {
 		return nil, err
 	}
 	defer res.Body.Close()
-	if res.StatusCode == http.StatusNotFound {
-		return nil, fmt.Errorf("update: %s: %w", filepath.Base(url), errNotFound)
-	}
 	if res.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("update: %s: %s", filepath.Base(url), res.Status)
 	}
@@ -288,11 +257,13 @@ func fetchGitHub(ctx context.Context) (*Info, error) {
 	if err := json.NewDecoder(io.LimitReader(res.Body, maxReleaseBytes)).Decode(&rel); err != nil {
 		return nil, err
 	}
-	latest := strings.TrimPrefix(rel.TagName, "v")
+	var latest string
+	var hasManifest bool
 	for _, a := range rel.Assets {
 		if a.Name != manifestName {
 			continue
 		}
+		hasManifest = true
 		// read where the release is read: when GitHub's downloads fail, so does the check, and the mirror is asked
 		manifest, err := getSmall(ctx, a.URL, maxManifestBytes)
 		if err != nil {
@@ -302,18 +273,17 @@ func fetchGitHub(ctx context.Context) (*Info, error) {
 			return nil, err // nothing for this platform in the release
 		}
 	}
+	if !hasManifest {
+		return nil, fmt.Errorf("update: release %s has no %s", rel.TagName, manifestName)
+	}
 	if compareVersions(latest, buildinfo.Version) <= 0 {
 		return nil, nil // already on the latest version (or newer, e.g. a dev build)
 	}
 	info := &Info{Version: latest, Notes: changelog.ReleaseNotes(rel.Body, buildinfo.Platform()), URL: rel.HTMLURL}
 	for _, a := range rel.Assets {
 		switch a.Name {
-		case versionedSetupName(latest):
-			info.setupURL, info.setupName = a.URL, a.Name // preferred: named after the release it belongs to
-		case legacySetupName:
-			if info.setupName == "" {
-				info.setupURL, info.setupName = a.URL, a.Name
-			}
+		case installerName:
+			info.setupURL, info.setupName = a.URL, a.Name
 		case "SHA256SUMS.txt":
 			info.sumsURL = a.URL
 		}
@@ -407,7 +377,7 @@ func (i *Info) fetchVerified(ctx context.Context, dir string) (string, error) {
 	}
 	name := i.setupName
 	if name == "" {
-		name = legacySetupName
+		name = installerName
 	}
 	want, err := findSum(sums, name)
 	if err != nil {

@@ -62,6 +62,9 @@ func fakeGitHub(t *testing.T, installerBody []byte, tag string) *httptest.Server
 		w.Header().Set("Content-Length", strconv.Itoa(len(installerBody))) // real GitHub downloads always send this
 		w.Write(installerBody)
 	})
+	mux.HandleFunc("/manifest", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{buildinfo.Platform(): strings.TrimPrefix(tag, "v")})
+	})
 	mux.HandleFunc("/sums", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(sumLine)) })
 	mux.HandleFunc("/release", func(w http.ResponseWriter, r *http.Request) {
 		rel := ghRelease{
@@ -70,6 +73,7 @@ func fakeGitHub(t *testing.T, installerBody []byte, tag string) *httptest.Server
 			HTMLURL: "https://example.invalid/releases/" + tag,
 			Assets: []ghAsset{
 				{Name: "Equinox-Setup.exe", URL: srv.URL + "/setup"},
+				{Name: "latest.json", URL: srv.URL + "/manifest"},
 				{Name: "SHA256SUMS.txt", URL: srv.URL + "/sums"},
 			},
 		}
@@ -96,44 +100,6 @@ func TestCheckReportsNewerRelease(t *testing.T) {
 	}
 	if info == nil || info.Version != "1.0.1" {
 		t.Fatalf("Check = %+v, want version 1.0.1", info)
-	}
-}
-
-// Releases carry the installer under a versioned name and, for the copies installed before that, under the
-// old fixed one. Whichever order the assets come in, a new client takes the versioned one and its checksum.
-func TestCheckPrefersTheVersionedInstaller(t *testing.T) {
-	old := buildinfo.Version
-	buildinfo.Version = "1.0.16"
-	t.Cleanup(func() { buildinfo.Version = old })
-
-	for name, assets := range map[string][]string{
-		"legacy first":    {"Equinox-Setup.exe", "Equinox-Setup-1.0.17.exe", "SHA256SUMS.txt"},
-		"versioned first": {"Equinox-Setup-1.0.17.exe", "Equinox-Setup.exe", "SHA256SUMS.txt"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			var srv *httptest.Server
-			mux := http.NewServeMux()
-			mux.HandleFunc("/release", func(w http.ResponseWriter, r *http.Request) {
-				rel := ghRelease{TagName: "v1.0.17"}
-				for _, n := range assets {
-					rel.Assets = append(rel.Assets, ghAsset{Name: n, URL: srv.URL + "/dl/" + n})
-				}
-				_ = json.NewEncoder(w).Encode(rel)
-			})
-			srv = httptest.NewServer(mux)
-			t.Cleanup(srv.Close)
-			oldURL := APIURL
-			APIURL = srv.URL + "/release"
-			t.Cleanup(func() { APIURL = oldURL })
-
-			info, err := Check(context.Background(), true)
-			if err != nil || info == nil {
-				t.Fatalf("Check = %+v, %v", info, err)
-			}
-			if info.setupName != "Equinox-Setup-1.0.17.exe" || !strings.HasSuffix(info.setupURL, "/dl/Equinox-Setup-1.0.17.exe") {
-				t.Fatalf("took %q from %s, want the versioned installer", info.setupName, info.setupURL)
-			}
-		})
 	}
 }
 
@@ -324,10 +290,15 @@ func TestCheckWithinReusesOnlyAYoungAnswer(t *testing.T) {
 	t.Cleanup(func() { buildinfo.Version = old })
 
 	var hits int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/manifest" {
+			_ = json.NewEncoder(w).Encode(map[string]string{buildinfo.Platform(): "1.0.1"})
+			return
+		}
 		hits++
 		_ = json.NewEncoder(w).Encode(ghRelease{TagName: "v1.0.1", Assets: []ghAsset{
-			{Name: "Equinox-Setup-1.0.1.exe", URL: "http://x/a.exe"}, {Name: "SHA256SUMS.txt", URL: "http://x/sums"},
+			{Name: "latest.json", URL: srv.URL + "/manifest"}, {Name: "Equinox-Setup.exe", URL: "http://x/a.exe"}, {Name: "SHA256SUMS.txt", URL: "http://x/sums"},
 		}})
 	}))
 	t.Cleanup(srv.Close)
@@ -345,5 +316,40 @@ func TestCheckWithinReusesOnlyAYoungAnswer(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	if _, err := CheckWithin(ctx, false, 10*time.Millisecond); err != nil || hits != 2 {
 		t.Fatalf("an answer older than the age asked for must be replaced: hits %d, err %v", hits, err)
+	}
+}
+
+// A release without the current metadata or installer must not be interpreted using its tag or old file names.
+func TestGitHubRequiresCurrentReleaseFormat(t *testing.T) {
+	oldV, oldAPI := buildinfo.Version, APIURL
+	buildinfo.Version = "1.1.4"
+	t.Cleanup(func() { buildinfo.Version, APIURL = oldV, oldAPI })
+	for _, c := range []struct {
+		name     string
+		manifest bool
+		setup    string
+	}{
+		{"no manifest", false, installerName},
+		{"only a versioned installer", true, "Equinox-Setup-1.1.5.exe"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var srv *httptest.Server
+			srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/manifest" {
+					_ = json.NewEncoder(w).Encode(map[string]string{buildinfo.Platform(): "1.1.5"})
+					return
+				}
+				assets := []ghAsset{{Name: c.setup, URL: srv.URL + "/setup"}, {Name: "SHA256SUMS.txt", URL: srv.URL + "/sums"}}
+				if c.manifest {
+					assets = append(assets, ghAsset{Name: manifestName, URL: srv.URL + "/manifest"})
+				}
+				_ = json.NewEncoder(w).Encode(ghRelease{TagName: "v1.1.5", Assets: assets})
+			}))
+			defer srv.Close()
+			APIURL = srv.URL
+			if info, err := fetchGitHub(context.Background()); err == nil || info != nil {
+				t.Fatalf("fetchGitHub = %+v, %v; want an error", info, err)
+			}
+		})
 	}
 }

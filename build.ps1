@@ -47,8 +47,7 @@ $env:GOARCH = $Arch
 $Suffix = if ($Arch -eq 'arm64') { '-arm64' } else { '' }
 
 New-Item -ItemType Directory -Force -Path dist | Out-Null
-# File names carry the version, so a rebuild for a new version would leave the previous one's files beside
-# them (and in the checksums): clear what this script makes. dist\beta and the like are not touched.
+# Clear previous build outputs. dist\beta and other subdirectories are not touched.
 Get-ChildItem dist -File | Where-Object { $_.Name -like 'Equinox*' -or $_.Name -eq 'SHA256SUMS.txt' } | Remove-Item -Force
 
 Step "Equinox.exe (версия для ПК: окно и трей)"
@@ -122,7 +121,10 @@ Pack dist\Equinox.exe "Equinox $Version.exe" $pcReadme "dist\Equinox-pc$Suffix.z
 Pack dist\Equinox-server.exe "Equinox-server $Version.exe" $serverReadme "dist\Equinox-server$Suffix.zip"
 
 Step "контрольные суммы"
-$sums = Get-ChildItem dist -File | Where-Object { $_.Name -like 'Equinox*' -and $_.Extension -in ".exe", ".zip" } | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name }
+# Hash only distribution packages, never the intermediate executables used to build them.
+$packages = @("dist\Equinox-pc$Suffix.zip", "dist\Equinox-server$Suffix.zip")
+if ($iscc) { $packages += "dist\Equinox-Setup$Suffix.exe" }
+$sums = $packages | ForEach-Object { Get-Item -LiteralPath $_ } | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name }
 Set-Content -Encoding ASCII -Path dist\SHA256SUMS.txt -Value $sums
 
 Write-Host ""

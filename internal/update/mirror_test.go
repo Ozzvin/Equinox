@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,17 +17,18 @@ import (
 // No test of this package may reach the real site: the mirror is off unless a test points it at a fake one.
 func init() { MirrorBase = "" }
 
-// fakeMirror serves what the site's /download/ folder holds: version.txt, SHA256SUMS.txt, the installer under
-// its versioned name, and (if notes is not empty) notes.md.
+// fakeMirror serves the current mirror format: latest.json, SHA256SUMS.txt, the fixed installer and optional notes.md.
 func fakeMirror(t *testing.T, tag string, installer []byte, notes string) *httptest.Server {
 	t.Helper()
 	version := strings.TrimPrefix(tag, "v")
 	sum := sha256.Sum256(installer)
-	name := versionedSetupName(version)
+	name := installerName
 	mux := http.NewServeMux()
-	mux.HandleFunc("/download/version.txt", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(tag)) })
+	mux.HandleFunc("/download/latest.json", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{buildinfo.Platform(): version})
+	})
 	mux.HandleFunc("/download/SHA256SUMS.txt", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(hex.EncodeToString(sum[:]) + "  " + name + "\n" + hex.EncodeToString(sum[:]) + "  Equinox-Setup.exe\n"))
+		w.Write([]byte(hex.EncodeToString(sum[:]) + "  " + name + "\n"))
 	})
 	mux.HandleFunc("/download/"+name, func(w http.ResponseWriter, r *http.Request) { w.Write(installer) })
 	mux.HandleFunc("/download/notes.md", func(w http.ResponseWriter, r *http.Request) {
@@ -65,7 +67,7 @@ func TestCheckFallsBackToTheMirror(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info == nil || info.Version != "1.0.1" || info.setupName != "Equinox-Setup-1.0.1.exe" || !strings.HasPrefix(info.setupURL, mirror.URL) {
+	if info == nil || info.Version != "1.0.1" || info.setupName != "Equinox-Setup.exe" || !strings.HasPrefix(info.setupURL, mirror.URL) {
 		t.Fatalf("the release must come from the mirror: %+v", info)
 	}
 	if info.Notes != "- Fixed the tray menu." {
@@ -131,7 +133,7 @@ func TestInstallerFromTheMirrorWhenGitHubDownloadsFail(t *testing.T) {
 	gh := fakeGitHub(t, body, "v1.0.1")
 	mirror := fakeMirror(t, "v1.0.1", body, "")
 	info := &Info{Version: "1.0.1", setupURL: gh.URL + "/missing", setupName: "Equinox-Setup.exe", sumsURL: gh.URL + "/sums",
-		mirrorSetupURL: mirror.URL + "/download/Equinox-Setup-1.0.1.exe", mirrorSumsURL: mirror.URL + "/download/SHA256SUMS.txt"}
+		mirrorSetupURL: mirror.URL + "/download/Equinox-Setup.exe", mirrorSumsURL: mirror.URL + "/download/SHA256SUMS.txt"}
 	if _, err := info.fetchVerified(context.Background(), t.TempDir()); err != nil {
 		t.Fatalf("the mirror's copy of the same installer must be accepted: %v", err)
 	}
@@ -142,13 +144,13 @@ func TestInstallerFromAMirrorThatIsBehindIsRefused(t *testing.T) {
 	gh := fakeGitHub(t, []byte("installer 1.0.2"), "v1.0.2")
 	old := fakeMirror(t, "v1.0.1", []byte("installer 1.0.1"), "")
 	info := &Info{Version: "1.0.2", setupURL: gh.URL + "/missing", setupName: "Equinox-Setup.exe", sumsURL: gh.URL + "/sums",
-		mirrorSetupURL: old.URL + "/download/Equinox-Setup-1.0.1.exe"}
+		mirrorSetupURL: old.URL + "/download/Equinox-Setup.exe"}
 	if _, err := info.fetchVerified(context.Background(), t.TempDir()); err == nil || !strings.Contains(err.Error(), "checksum") {
 		t.Fatalf("an older installer from the mirror must fail the checksum, got %v", err)
 	}
 }
 
-// A mirror with a manifest is read by it, not by version.txt: the tag may be ahead of this platform's files.
+// The manifest gives the version of each platform independently.
 func TestMirrorReadsTheManifest(t *testing.T) {
 	mirror := fakeMirror(t, "v1.0.1", []byte("x"), "")
 	mux := http.NewServeMux()
@@ -179,5 +181,46 @@ func TestReleaseFromGitHubKnowsTheMirror(t *testing.T) {
 	}
 	if info.mirrorSetupURL != "https://mirror.invalid/download/Equinox-Setup.exe" || info.mirrorSumsURL != "https://mirror.invalid/download/SHA256SUMS.txt" {
 		t.Fatalf("mirror addresses: %q %q", info.mirrorSetupURL, info.mirrorSumsURL)
+	}
+}
+
+func TestMirrorRequiresCurrentReleaseFormat(t *testing.T) {
+	for _, c := range []struct {
+		name, manifest, sums string
+		status               int
+	}{
+		{"missing manifest", "", "hash  Equinox-Setup.exe\n", http.StatusNotFound},
+		{"unavailable manifest", "", "hash  Equinox-Setup.exe\n", http.StatusServiceUnavailable},
+		{"invalid manifest", "<html>", "hash  Equinox-Setup.exe\n", http.StatusOK},
+		{"only a versioned installer", `{"windows":"1.1.5"}`, "hash  Equinox-Setup-1.1.5.exe\n", http.StatusOK},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var versionHits int
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/latest.json":
+					w.WriteHeader(c.status)
+					w.Write([]byte(c.manifest))
+				case "/version.txt":
+					versionHits++
+					w.Write([]byte("v1.1.5"))
+				case "/SHA256SUMS.txt":
+					w.Write([]byte(c.sums))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			useMirror(t, "1.1.4", downGitHub(t).URL, srv.URL+"/")
+			oldPackaging := buildinfo.Packaging
+			buildinfo.Packaging = "windows"
+			t.Cleanup(func() { buildinfo.Packaging = oldPackaging })
+			if info, err := fetchMirror(context.Background()); err == nil || info != nil {
+				t.Fatalf("fetchMirror = %+v, %v; want an error", info, err)
+			}
+			if versionHits != 0 {
+				t.Fatalf("requested obsolete version.txt %d times", versionHits)
+			}
+		})
 	}
 }

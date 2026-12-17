@@ -22,13 +22,9 @@ if [ "$MODE" = release ]; then
   # the sums of older releases were written on Windows, with CRLF line ends
   [ ! -f "$RUNNER_TEMP/prev/SHA256SUMS.txt" ] || sed -i 's/$//' "$RUNNER_TEMP/prev/SHA256SUMS.txt"
 
-  # the version of each platform in the previous release: its latest.json, or (before it existed) its tag for all
-  prevver=${prev#v}
-  if [ -f "$RUNNER_TEMP/prev/latest.json" ]; then
-    manifest=$(cat "$RUNNER_TEMP/prev/latest.json")
-  else
-    manifest=$(jq -n --arg v "$prevver" '{windows: $v, umbrel: $v}')
-  fi
+  # Carry platform versions only from the previous release's manifest, never from its common tag.
+  [ -f "$RUNNER_TEMP/prev/latest.json" ] || { echo "no latest.json in $prev"; exit 1; }
+  manifest=$(cat "$RUNNER_TEMP/prev/latest.json")
 
   carry() { # platform
     local platform=$1 name sum
